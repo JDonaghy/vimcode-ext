@@ -96,6 +96,20 @@ DAP_FIELDS: dict[str, object] = {
     "acquire": None,
 }
 
+# `[ui]`'s sandbox allow-list (`vimcode::core::extensions::UiConfig`):
+# `ui.widget`/`ui.tree` kind names an extension's scripts may build, and
+# host-service names (`"http"`/`"process"`/`"terminal"`) they may call
+# through. Both default to an empty list when the manifest omits `[ui]`
+# (or the whole table) -- `kinds` because that is its own semantic default
+# ("declares none"); `services` is resolved to "every known service" only
+# at runtime in vimcode's sandbox, not here, so the raw field this gate
+# compares still defaults to empty, matching what an omitted manifest table
+# literally says.
+UI_FIELDS: dict[str, object] = {
+    "kinds": [],
+    "services": [],
+}
+
 # Native tool acquisition (#1345, `vimcode::core::tool_acquire::AcquireConfig`).
 # `acquire` mirrors like `dependencies` above -- copied byte-for-byte from the
 # manifest, not expanded with the Rust struct's per-kind field defaults (there
@@ -408,6 +422,7 @@ def check_registry(root: pathlib.Path, manifests: dict[str, dict]) -> list[str]:
         problems += compare_table(f"'{name}'", TOP_FIELDS, man, reg)
         problems += compare_table(f"'{name}'.lsp", LSP_FIELDS, man.get("lsp"), reg.get("lsp"))
         problems += compare_table(f"'{name}'.dap", DAP_FIELDS, man.get("dap"), reg.get("dap"))
+        problems += compare_table(f"'{name}'.ui", UI_FIELDS, man.get("ui"), reg.get("ui"))
 
     return problems
 
