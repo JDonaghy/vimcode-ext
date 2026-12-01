@@ -202,14 +202,33 @@ own credential files (`~/.pgpass`, `~/.my.cnf`, `PGSERVICE`), not persist it.
 This repository's Lua is not executed by the repo's CI gate — see the root
 `README.md`'s "What is NOT tested here" section. `scripts/validate.py` only
 proves `manifest.toml` parses and matches `registry.json`; it never loads
-`sql_tool.lua`. `tests/sql_tool_spec.lua` in this directory is a genuine,
-runnable black-box test (mocking the `vimcode` table) that drives the real
-`sql_tool.lua` against the real `sqlite3` CLI; it is run during development
-with `luajit` (or `lua5.4`) + `sqlite3` on PATH and currently passes 158
-checks. Two caveats keep it from being proof the extension works in VimCode:
-it is not wired into CI, and `luajit` is Lua 5.1, not the Lua 5.4/mlua sandbox
-VimCode embeds — so the manual smoke below (in a real build) remains the real
-proof, especially for the panel and dialog, which the mock can only approximate.
+`sql_tool.lua`.
+
+Two Lua tests live under `tests/`:
+
+- `tests/sql_tool_spec.lua` is a real vimcode extension test harness spec
+  (`vimcode --test-extension sql-tool tests/sql_tool_spec.lua` — see vimcode
+  `EXTENSIONS.md`'s "Testing Extensions Headlessly"). It runs the real
+  `sql_tool.lua` against a real vimcode engine — through the real v3
+  `ui.widget`/`vimcode.ui.open` bindings and this extension's `[ui]` sandbox
+  allow-list — stubbing only the external `sqlite3` binary
+  (`tests/fixtures/fake_sqlite3.lua`). It covers the main flow: open a
+  database, run a query, see its rows in the SQL Results tab, then a failing
+  query surfacing an error in that same tab. This is the closest this repo
+  comes to automated proof the migration to v3 actually works, but it still
+  requires a `vimcode` binary to run, which this repo's CI does not build —
+  see the root README's "What is NOT tested here".
+- `tests/standalone_mock_test.lua` is the older, finer-grained regression
+  net: it mocks the `vimcode`/`ui` tables itself and drives `sql_tool.lua`
+  against the real `sqlite3` CLI, run during development with `luajit` (or
+  `lua5.4`) + `sqlite3` on PATH, currently passing 158 checks. Because it
+  fakes the `ui`/`vimcode.ui` surface rather than a real engine, it cannot
+  catch a schema mismatch, a sandbox denial, or a wrong event shape — only
+  `sql_tool_spec.lua` above does. It is not wired into CI, and `luajit` is
+  Lua 5.1, not the Lua 5.4/mlua sandbox VimCode embeds.
+
+Neither replaces the manual smoke below for the panel and connection dialog,
+which both tests only approximate.
 
 To verify by hand in a real VimCode build:
 
@@ -238,3 +257,9 @@ To verify by hand in a real VimCode build:
    Then run `:SqlPickRecent` — expect both paths in the picker, most recent
    first. Restart VimCode and run `:SqlPickRecent` again — expect the same
    two entries to still be there.
+7. `:SqlNewConnection` — expect the connection dialog to open as its own
+   editor tab. `<Tab>` / `<Shift-Tab>` should move focus forward/backward
+   through the name field, engine dropdown, path field and the Connect/
+   Cancel button row. Type a name and a valid path, then Cancel — expect the
+   dialog's tab to close immediately (no connection saved, no entry added to
+   the panel's Connection section) rather than leaving an empty tab behind.
