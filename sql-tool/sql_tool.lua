@@ -24,8 +24,24 @@
 -- responsive while a query is in flight.
 
 local QUERY_BUFFER_NAME = "sql-tool query.sql"
-local RESULTS_VIEW = "sql_tool_results"
+-- v3 UI: two fixed widget ids for the results pane -- one per widget KIND
+-- the pane can show (a `data_table` for rows, a `text_display` for the
+-- status/error fallback). A widget's `kind` is fixed at its first
+-- `ui.widget()` call and never changes for that id again (a later call
+-- with the same id folds its fields into the SAME retained descriptor,
+-- it does not replace the kind) -- so swapping between the two looks is
+-- swapping which id is current, via `results_view:update(...)`, never
+-- reusing one id for both kinds.
+local RESULTS_TABLE_WIDGET = "sql_tool_results_table"
+local RESULTS_TEXT_WIDGET = "sql_tool_results_text"
 local MAX_RECENTS = 10
+
+-- Wraps a plain Lua string as the `StyledText` shape every v3 label/hint/
+-- cell field requires (`{spans = {{text = ...}}}`): one unstyled span, no
+-- colour/bold/italic/underline override.
+local function st(text)
+  return { spans = { { text = tostring(text) } } }
+end
 
 -- Connection + results state. None of this is persisted except `recents`
 -- (via vimcode.storage); everything else is in-memory and reset on reload.
@@ -57,16 +73,20 @@ local row_values = {}
 -- cycle (unsorted -> asc -> desc -> unsorted) that landed in
 -- JDonaghy/vimcode#2034. Since that change, a click on a results-grid column
 -- header makes the *engine* reorder the painted rows (numeric-aware -- it
--- parses numeric cells) and also dispatches a `HeaderClicked` event to our
--- on_event. We deliberately do NOT re-sort `rows` ourselves on that event: the
--- engine's overlay already reordered the paint, so a second, plugin-side sort
--- would just fight it (see the on_event handler on RESULTS_VIEW below). We only
--- track the cycle here so the status-line feedback matches what the engine
+-- parses numeric cells) and also dispatches a `HeaderClicked` event to
+-- `on_results_table_event`. We deliberately do NOT re-sort `rows` ourselves
+-- on that event: the engine's overlay already reordered the paint, so a
+-- second, plugin-side sort would just fight it. We only track the cycle
+-- here so the status-line feedback matches what the engine
 -- painted. `:SqlSort` remains for scripted sorting and for exact typed/NULL
 -- ordering of `row_values`, which the engine's string-based overlay can't do.
 local header_sort_col = nil
 local header_sort_dir = nil
-local results_pane_opened = false
+-- The `vimcode.ui.open` handle for the results pane, once a query has
+-- opened it (nil until then). `:update(widget)` re-points it at whichever
+-- of the two fixed-id widgets above is current; there is no separate
+-- "is it open" flag to track -- nil-ness of this variable is that flag.
+local results_view = nil
 local query_buffer_opened = false
 -- Sidebar object-panel refresh, defined in the "Database panel" block at the
 -- end of the file. Forward-declared so open_db can trigger a refresh the
@@ -315,22 +335,122 @@ local adapter_list = { sqlite_adapter }
 -- dialog's engine dropdown sets current_adapter per connection.
 current_adapter = sqlite_adapter
 
--- Open the results view once, the first time a query runs, as its own editor
--- tab. Reused across runs via the guard below (open_view always opens a NEW
--- tab, so re-opening would pile up duplicates).
+-- A click on a results-grid column header. Since JDonaghy/vimcode#2034 the
+-- engine already reordered the painted rows itself (numeric-aware, and in a
+-- 3-state unsorted->asc->desc cycle) BEFORE this fires, so we must NOT
+-- reorder `rows`/`row_values` again -- doing so would layer a second,
+-- conflicting sort on top. We only mirror the engine's cycle to report, on
+-- the status line, what the click just did (there is no other feedback that
+-- a header click registered). `:SqlSort` is still the way to get exact typed
+-- / NULL-aware ordering, which the engine's string overlay doesn't offer.
+local function on_results_table_event(event)
+  -- `event` is `vimcode.ui.open`'s raw dispatch shape for a `DataTable`
+  -- widget: `{<widget id>, {<DataTableEvent variant> = {...}}}`.
+  local payload = event[2]
+  if payload == nil or payload.HeaderClicked == nil then
+    return
+  end
+  -- `col` is 0-based into the displayed columns; guard against a stale
+  -- index (a header click racing a just-changed result set).
+  local ci = (payload.HeaderClicked.col or -1) + 1
+  if ci < 1 or ci > #columns then
+    return
+  end
+  if header_sort_col == ci and header_sort_dir == "asc" then
+    header_sort_dir = "desc"
+  elseif header_sort_col == ci and header_sort_dir == "desc" then
+    header_sort_col, header_sort_dir = nil, nil
+  else
+    header_sort_col, header_sort_dir = ci, "asc"
+  end
+  if header_sort_col == nil then
+    vimcode.message("sql-tool: cleared sort on " .. columns[ci])
+  else
+    vimcode.message(
+      "sql-tool: sorted by " .. columns[ci] .. " " .. header_sort_dir .. " (header click)"
+    )
+  end
+end
+
+-- The status/error fallback widget: one `text_display` line per line of
+-- `status_text` (plus `error_text`, blank-line separated, when set) --
+-- the v3 equivalent of the old `{kind = "text_view", text = ...}` render.
+local function build_results_text_widget()
+  local text = status_text
+  if error_text then
+    text = status_text .. "\n\n" .. error_text
+  end
+  local display_lines = {}
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    display_lines[#display_lines + 1] = { spans = { { text = line } } }
+  end
+  if #display_lines == 0 then
+    display_lines[1] = { spans = { { text = "" } } }
+  end
+  return ui.widget("text_display", { id = RESULTS_TEXT_WIDGET, lines = display_lines })
+end
+
+-- The results grid: a `data_table` widget built fresh from `columns`/
+-- `rows`, registering the header-click mirror above every time.
+local function build_results_table_widget()
+  local view_columns = {}
+  for i, name in ipairs(columns) do
+    -- `Content { min, max }` floors each column at its header width (the
+    -- old `min_width`, JDonaghy/vimcode#2034) and otherwise sizes to
+    -- content; v3's `ColumnWidth` has no "floor, then grow with no
+    -- ceiling" variant, so `max` is set generously high rather than
+    -- omitted.
+    view_columns[i] = { title = name, width = { Content = { min = #name, max = 100000 } } }
+  end
+  local table_rows = {}
+  for i, row in ipairs(rows) do
+    local cells = {}
+    for ci, cell in ipairs(row.cells) do
+      cells[ci] = { spans = { { text = cell } } }
+    end
+    table_rows[i] = { cells = cells }
+  end
+  local handle = ui.widget("data_table", {
+    id = RESULTS_TABLE_WIDGET,
+    columns = view_columns,
+    rows = table_rows,
+  })
+  handle:on("DataTable", on_results_table_event)
+  return handle
+end
+
+-- Builds whichever of the two results widgets the current state calls for,
+-- then opens the results pane (the first time this runs, as its own editor
+-- tab) or re-points the already-open pane at it.
 --
 -- Caveat worth knowing: there is no "focus the existing tab" API, so on a
--- re-run the refresh lands in this tab even when it is sitting behind the
+-- re-run the update lands in this tab even when it is sitting behind the
 -- query buffer -- a background update can look like "nothing happened". To
 -- counter that, run_query's on_exit also prints a one-line status message
 -- (row count / error) so a re-run always announces itself in the status line
 -- regardless of which tab is in front.
-local function ensure_results_pane_open()
-  if results_pane_opened then
-    return
+local function refresh_results_view()
+  local widget
+  if error_text or #columns == 0 then
+    widget = build_results_text_widget()
+  else
+    widget = build_results_table_widget()
   end
-  results_pane_opened = true
-  vimcode.ui.open_view(RESULTS_VIEW, { location = "tab" })
+  if results_view == nil then
+    results_view = vimcode.ui.open(widget, { placement = "tab", title = "SQL Results" })
+  else
+    results_view:update(widget)
+  end
+end
+
+-- Like `refresh_results_view`, but never opens the pane -- used where the
+-- old code refreshed an already-registered-but-maybe-never-opened view
+-- unconditionally (register_view had no "unopened" state to guard against;
+-- v3's widget-on-first-build does).
+local function refresh_results_view_if_open()
+  if results_view ~= nil then
+    refresh_results_view()
+  end
 end
 
 local function run_query(sql)
@@ -351,8 +471,7 @@ local function run_query(sql)
   running = true
   status_text = "running..."
   error_text = nil
-  ensure_results_pane_open()
-  vimcode.ui.refresh(RESULTS_VIEW)
+  refresh_results_view()
 
   -- Snapshot the adapter + connection for this query so the async callbacks
   -- below use the engine that was current when it launched, even if the user
@@ -408,7 +527,7 @@ local function run_query(sql)
       end
 
       -- Announce the outcome in the status line too: the results tab may be in
-      -- the background (open_view can't re-focus an existing tab), so this is
+      -- the background (there is no "focus the existing tab" API), so this is
       -- how a re-run tells you it ran without you switching to the tab.
       if error_text then
         vimcode.message("sql-tool: query error -- see SQL Results tab")
@@ -416,7 +535,7 @@ local function run_query(sql)
         vimcode.message("sql-tool: " .. status_text)
       end
 
-      vimcode.ui.refresh(RESULTS_VIEW)
+      refresh_results_view()
     end,
   })
 
@@ -424,7 +543,7 @@ local function run_query(sql)
     running = false
     status_text = "error"
     error_text = "could not start " .. adapter.binary .. ": " .. tostring(err)
-    vimcode.ui.refresh(RESULTS_VIEW)
+    refresh_results_view()
   end
 end
 
@@ -566,10 +685,11 @@ end
 -- :SqlSort <column|index> [asc|desc]   reorder the current result rows in
 -- place (no re-query) by one column, comparing the typed values kept in
 -- `row_values`. This is the typed/NULL-aware complement to the engine's
--- built-in header-click sort (JDonaghy/vimcode#2034, handled in RESULTS_VIEW's
--- on_event): clicking a header lets the engine reorder by the painted cell
--- strings, while `:SqlSort` sorts by the decoded values, so a numeric column
--- sorts numerically and NULLs order predictably (first asc / last desc). A
+-- built-in header-click sort (JDonaghy/vimcode#2034, handled in
+-- `on_results_table_event`): clicking a header lets the engine reorder by
+-- the painted cell strings, while `:SqlSort` sorts by the decoded values,
+-- so a numeric column sorts numerically and NULLs order predictably (first
+-- asc / last desc). A
 -- column may be named or given as a 1-based index into the displayed
 -- (alphabetically sorted) columns.
 vimcode.command("SqlSort", function(args)
@@ -636,7 +756,7 @@ vimcode.command("SqlSort", function(args)
   end
   rows, row_values = new_rows, new_values
 
-  vimcode.ui.refresh(RESULTS_VIEW)
+  refresh_results_view()
   vimcode.message("sql-tool: sorted by " .. columns[ci] .. (descending and " desc" or " asc"))
 end)
 
@@ -821,83 +941,6 @@ vimcode.keymap.set("n", "<leader>r", function()
   vimcode.command_run("SqlRun")
 end)
 
-vimcode.ui.register_view(RESULTS_VIEW, {
-  title = "SQL Results",
-  icon = "",
-  fallback_icon = "R",
-  -- Tab-only: the results grid is opened as an editor split, never browsed
-  -- from the activity bar, so suppress its sidebar panel (vimcode#2032).
-  -- Ignored (no-op) on an engine predating that option.
-  sidebar = false,
-
-  render = function(_)
-    if error_text then
-      return {
-        kind = "text_view",
-        text = status_text .. "\n\n" .. error_text,
-        filetype = "text",
-      }
-    end
-    if #columns == 0 then
-      return {
-        kind = "text_view",
-        text = status_text,
-        filetype = "text",
-      }
-    end
-    local view_columns = {}
-    for i, name in ipairs(columns) do
-      -- `min_width` (JDonaghy/vimcode#2034) floors each column at its header
-      -- width so the column name can't be squeezed to an unreadable sliver
-      -- when a result has many columns; above that floor the column sizes to
-      -- its content. Old engines without the field ignore it and fall back to
-      -- the previous even Flex split. (Units are character cells on the TUI,
-      -- pixels on the GUI backends -- #name is a sane floor in both: a readable
-      -- minimum on the TUI, negligible on the GUI where content drives width.)
-      view_columns[i] = { title = name, editable = false, min_width = #name }
-    end
-    return {
-      kind = "table",
-      columns = view_columns,
-      rows = rows,
-    }
-  end,
-
-  -- A click on a results-grid column header. Since JDonaghy/vimcode#2034 the
-  -- engine already reordered the painted rows itself (numeric-aware, and in a
-  -- 3-state unsorted->asc->desc cycle) BEFORE this fires, so we must NOT
-  -- reorder `rows`/`row_values` again -- doing so would layer a second,
-  -- conflicting sort on top. We only mirror the engine's cycle to report, on
-  -- the status line, what the click just did (there is no other feedback that
-  -- a header click registered). `:SqlSort` is still the way to get exact typed
-  -- / NULL-aware ordering, which the engine's string overlay doesn't offer.
-  on_event = function(_, event)
-    if event == nil or event.kind ~= "HeaderClicked" then
-      return
-    end
-    -- event.col is 0-based into the displayed columns; guard against a stale
-    -- index (a header click racing a just-changed result set).
-    local ci = (event.col or -1) + 1
-    if ci < 1 or ci > #columns then
-      return
-    end
-    if header_sort_col == ci and header_sort_dir == "asc" then
-      header_sort_dir = "desc"
-    elseif header_sort_col == ci and header_sort_dir == "desc" then
-      header_sort_col, header_sort_dir = nil, nil
-    else
-      header_sort_col, header_sort_dir = ci, "asc"
-    end
-    if header_sort_col == nil then
-      vimcode.message("sql-tool: cleared sort on " .. columns[ci])
-    else
-      vimcode.message(
-        "sql-tool: sorted by " .. columns[ci] .. " " .. header_sort_dir .. " (header click)"
-      )
-    end
-  end,
-})
-
 -- ===========================================================================
 -- Connection manager + database panel (activity-bar sidebar)
 --
@@ -922,7 +965,23 @@ vimcode.ui.register_view(RESULTS_VIEW, {
 
 local PANEL = "sql_tool"
 local TOP_N = 1000
-local CONN_DIALOG = "sql_tool_conn"
+-- v3 UI: the connection dialog's one `form` widget id, and the `vimcode.ui.
+-- open` view handle for its currently-open tab (nil until `open_conn_dialog`
+-- runs at least once). Unlike the results pane, opening the dialog always
+-- opens a fresh tab (matching the old `open_view`'s behaviour, which had no
+-- "reuse the existing tab" mode either) -- `conn_view` always names the
+-- *latest* tab's handle, not necessarily the only one open.
+local CONN_FORM_WIDGET = "sql_tool_conn_form"
+local conn_form_widget = nil
+local conn_view = nil
+-- Forward-declared (like `refresh_objects` below): `open_conn_dialog` is
+-- defined, and called from `connect_picker`/`run_action`, before the
+-- "Connection dialog" block further down assigns these three -- the same
+-- "declare the upvalue now, assign the function later" shape the file
+-- already uses once.
+local open_conn_dialog
+local conn_form_fields
+local apply_conn_form_event
 
 -- Catalog of the connected database, its per-table column cache, and which
 -- tables are expanded in the tree. Rebuilt on connect / refresh; columns and
@@ -1205,12 +1264,22 @@ local function do_disconnect()
   error_text = nil
   columns, rows, row_values = {}, {}, {}
   refresh_objects() -- current_conn == nil, so this clears the tree
-  vimcode.ui.refresh(RESULTS_VIEW)
+  refresh_results_view_if_open()
   vimcode.message("sql-tool: disconnected")
 end
 
-local function open_conn_dialog()
-  vimcode.ui.open_view(CONN_DIALOG, { location = "tab" })
+-- Opens a fresh "SQL Connection" tab every call, matching the old
+-- `open_view`'s behaviour (which had no "reuse the existing tab" mode
+-- either): `conn_form_widget`/`conn_view` are reassigned to the new tab's
+-- handles, so an event from an EARLIER tab's form (if one is still open)
+-- keeps firing into whatever handler it registered at build time, but only
+-- the latest tab's Connect/Cancel can reach `connect_config`/clear the
+-- shared `conn_form` state -- the same single-shared-state quirk the old
+-- API had.
+function open_conn_dialog()
+  conn_form_widget = ui.widget("form", { id = CONN_FORM_WIDGET, fields = conn_form_fields() })
+  conn_form_widget:on("Form", apply_conn_form_event)
+  conn_view = vimcode.ui.open(conn_form_widget, { placement = "tab", title = "SQL Connection" })
 end
 
 local function connect_picker()
@@ -1375,7 +1444,7 @@ vimcode.on("panel_context_menu", function(arg)
 end)
 
 -- ===========================================================================
--- Connection dialog (vimcode.ui.register_view form, opened in a tab)
+-- Connection dialog (a `form` widget, v3 `vimcode.ui.open`, opened in a tab)
 --
 -- A form: a name, an engine dropdown, the selected engine's connection fields
 -- (SQLite: a file path; a server engine would add host/port/user and a masked
@@ -1383,8 +1452,12 @@ end)
 -- the connection and saves it (minus any password) to the panel's
 -- saved-connection list. Cancel clears the form and closes the dialog's tab.
 --
--- Registered `sidebar = false` (vimcode#2032) so it has no activity-bar icon
--- of its own -- it is only ever opened as a tab via open_conn_dialog().
+-- `form`'s own `Interactive` gives Tab/Shift-Tab focus traversal between
+-- fields for free -- there is no separate "sidebar = false" declaration to
+-- make here either: a v3 view opened via `vimcode.ui.open` never gets an
+-- activity-bar icon of its own (unlike the old `register_view`, where that
+-- took an explicit opt-out), matching this dialog's "tab only" intent with
+-- no setting at all.
 -- ===========================================================================
 
 local conn_form = { engine = adapter_list[1].kind, name = "", values = {}, status = "" }
@@ -1392,94 +1465,116 @@ local conn_form = { engine = adapter_list[1].kind, name = "", values = {}, statu
 local function conn_form_engine_index()
   for i, a in ipairs(adapter_list) do
     if a.kind == conn_form.engine then
-      return i - 1 -- dropdown `selected` is 0-based
+      return i - 1 -- Dropdown `selected_idx` is 0-based
     end
   end
   return 0
 end
 
-vimcode.ui.register_view(CONN_DIALOG, {
-  title = "SQL Connection",
-  icon = "\u{f1c0}",
-  fallback_icon = "C",
-  -- Tab-only: opened via open_conn_dialog(), never from the activity bar, so
-  -- no sidebar icon (vimcode#2032). No-op on an engine predating the option.
-  sidebar = false,
+-- Maps an adapter's `conn_fields[].type` string to a v3 `FieldKind`. Only
+-- "text" is used today (SQLite's file path); "password" is kept so a future
+-- server adapter's masked field (see strip_secrets above) needs no change
+-- here.
+local CONN_FIELD_KIND = {
+  text = function(value, placeholder)
+    return { TextInput = { value = value, placeholder = placeholder or "" } }
+  end,
+  password = function(value, placeholder)
+    return { PasswordInput = { value = value, placeholder = placeholder or "" } }
+  end,
+}
 
-  render = function(_)
-    local adapter = adapters[conn_form.engine] or adapter_list[1]
-    local engine_options = {}
-    for i, a in ipairs(adapter_list) do
-      engine_options[i] = a.display
-    end
-    local fields = {
-      { type = "label", id = "hdr", label = "New connection" },
-      { type = "text", id = "name", label = "Name", value = conn_form.name,
-        placeholder = "my database" },
-      { type = "dropdown", id = "engine", label = "Engine",
-        options = engine_options, selected = conn_form_engine_index() },
+-- Builds the dialog's current field list from `conn_form` -- the v3
+-- equivalent of the old `register_view`'s `render()`, called both to build
+-- the form widget the first time and to patch its `fields` prop (via
+-- `conn_form_widget:set(...)`) whenever the engine/values/status change.
+function conn_form_fields()
+  local adapter = adapters[conn_form.engine] or adapter_list[1]
+  local engine_options = {}
+  for i, a in ipairs(adapter_list) do
+    engine_options[i] = st(a.display)
+  end
+  local fields = {
+    { id = "hdr", label = st("New connection"), kind = "Label" },
+    { id = "name", label = st("Name"),
+      kind = { TextInput = { value = conn_form.name, placeholder = "my database" } } },
+    { id = "engine", label = st("Engine"),
+      kind = { Dropdown = { options = engine_options, selected_idx = conn_form_engine_index() } } },
+  }
+  for _, f in ipairs(adapter.conn_fields or {}) do
+    local make_kind = CONN_FIELD_KIND[f.type] or CONN_FIELD_KIND.text
+    fields[#fields + 1] = {
+      id = "f:" .. f.id,
+      label = st(f.label),
+      kind = make_kind(conn_form.values[f.id] or "", f.placeholder),
     }
-    for _, f in ipairs(adapter.conn_fields or {}) do
-      fields[#fields + 1] = {
-        type = f.type,
-        id = "f:" .. f.id,
-        label = f.label,
-        value = conn_form.values[f.id] or "",
-        placeholder = f.placeholder,
-      }
-    end
-    -- Connect first: Enter on a button row activates its first enabled button.
-    fields[#fields + 1] = { type = "buttons", id = "actions", buttons = {
-      { id = "connect", label = "Connect", variant = "primary" },
-      { id = "cancel", label = "Cancel", variant = "secondary" },
-    } }
-    if conn_form.status ~= "" then
-      fields[#fields + 1] = { type = "read_only", id = "status", label = "Status",
-        value = conn_form.status }
-    end
-    return { id = "conn", schema_version = 1, fields = fields }
-  end,
+  end
+  -- Connect first: Enter on a button row activates its first enabled button.
+  fields[#fields + 1] = {
+    id = "actions",
+    label = st(""),
+    kind = { ButtonRow = { buttons = {
+      { id = "connect", label = "Connect" },
+      { id = "cancel", label = "Cancel" },
+    } } },
+  }
+  if conn_form.status ~= "" then
+    fields[#fields + 1] = { id = "status", label = st("Status"), kind = { ReadOnly = { value = st(conn_form.status) } } }
+  end
+  return fields
+end
 
-  on_event = function(_, event)
-    local kind = event.kind
-    local wid = event.widget_id or ""
-    if kind == "DropdownChanged" and wid == "engine" then
-      local a = adapter_list[(event.value or 0) + 1]
-      if a then
-        conn_form.engine = a.kind
-      end
-      vimcode.ui.refresh(CONN_DIALOG)
-    elseif kind == "TextChanged" or kind == "TextCommitted" then
-      if wid == "name" then
-        conn_form.name = event.value or ""
-      elseif wid:sub(1, 2) == "f:" then
-        conn_form.values[wid:sub(3)] = event.value or ""
-      end
-      -- No refresh on keystrokes: the engine owns the focused field's edit
-      -- state; we just record the latest value for the next paint / connect.
-    elseif kind == "ButtonClicked" and wid == "connect" then
-      local name = conn_form.name
-      if name == "" then
-        name = conn_form.values.path or conn_form.engine
-      end
-      local connected = connect_config({
-        name = name,
-        engine = conn_form.engine,
-        values = conn_form.values,
-      })
-      conn_form.status = connected
-          and ("connected to " .. current_adapter.label(current_conn))
-        or "connection failed"
-      vimcode.ui.refresh(CONN_DIALOG)
-    elseif kind == "ButtonClicked" and wid == "cancel" then
-      conn_form = { engine = adapter_list[1].kind, name = "", values = {}, status = "" }
-      vimcode.ui.refresh(CONN_DIALOG)
-      -- No vimcode.ui.close_view yet, so close the dialog as an ex command.
-      -- The click came from this view, so its tab is the active one.
-      vimcode.command_run("tabclose")
+-- `conn_form_widget`'s "Form" event handler. `event` is `vimcode.ui.open`'s
+-- raw dispatch shape: `{<form's own widget id>, {<FormEvent variant> =
+-- {id = <field id>, ...}}}` -- `id` inside the payload is the FIELD's id,
+-- mirroring the old `event.widget_id`.
+function apply_conn_form_event(event)
+  local payload = event[2]
+  if payload == nil then
+    return
+  end
+  if payload.DropdownChanged and payload.DropdownChanged.id == "engine" then
+    local a = adapter_list[(payload.DropdownChanged.selected_idx or 0) + 1]
+    if a then
+      conn_form.engine = a.kind
     end
-  end,
-})
+    conn_form_widget:set({ fields = conn_form_fields() })
+  elseif payload.TextInputChanged or payload.TextInputCommitted then
+    local info = payload.TextInputChanged or payload.TextInputCommitted
+    local fid = info.id
+    if fid == "name" then
+      conn_form.name = info.value or ""
+    elseif fid:sub(1, 2) == "f:" then
+      conn_form.values[fid:sub(3)] = info.value or ""
+    end
+    -- No `:set()` on keystrokes: the widget owns the focused field's own
+    -- edit/cursor state; we just record the latest value for the next
+    -- rebuild / connect.
+  elseif payload.ButtonClicked and payload.ButtonClicked.id == "connect" then
+    local name = conn_form.name
+    if name == "" then
+      name = conn_form.values.path or conn_form.engine
+    end
+    local connected = connect_config({
+      name = name,
+      engine = conn_form.engine,
+      values = conn_form.values,
+    })
+    conn_form.status = connected
+        and ("connected to " .. current_adapter.label(current_conn))
+      or "connection failed"
+    conn_form_widget:set({ fields = conn_form_fields() })
+  elseif payload.ButtonClicked and payload.ButtonClicked.id == "cancel" then
+    conn_form = { engine = adapter_list[1].kind, name = "", values = {}, status = "" }
+    conn_form_widget:set({ fields = conn_form_fields() })
+    -- v3's `vimcode.ui.open` view handle supports `:close()` directly --
+    -- unlike the old register_view API, no `tabclose` ex-command workaround
+    -- is needed here.
+    if conn_view ~= nil then
+      conn_view:close()
+    end
+  end
+end
 
 vimcode.command("SqlNewConnection", function(_)
   open_conn_dialog()

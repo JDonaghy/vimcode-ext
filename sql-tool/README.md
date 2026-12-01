@@ -74,8 +74,8 @@ There is no visual-mode binding: see "Known limitations" below.
   deduplicated by path.
 - `:SqlRun` reads the buffer (or a hand-typed numeric range), spawns
   `sqlite3 <db> -json '<query>'`, and shows the parsed rows in a results
-  view (`vimcode.ui.register_view`, `kind = "table"`) opened as its own tab,
-  reused across runs. Because a re-run can update that tab while it sits
+  pane (a v3 `data_table` widget placed with `vimcode.ui.open`) opened as
+  its own tab, reused across runs. Because a re-run can update that tab while it sits
   behind the query buffer, each run also prints a one-line status message
   (row count, or an error pointer) so it never looks like nothing happened.
   Column names come from the union of keys
@@ -205,7 +205,7 @@ proves `manifest.toml` parses and matches `registry.json`; it never loads
 `sql_tool.lua`. `tests/sql_tool_spec.lua` in this directory is a genuine,
 runnable black-box test (mocking the `vimcode` table) that drives the real
 `sql_tool.lua` against the real `sqlite3` CLI; it is run during development
-with `luajit` (or `lua5.4`) + `sqlite3` on PATH and currently passes 136
+with `luajit` (or `lua5.4`) + `sqlite3` on PATH and currently passes 158
 checks. Two caveats keep it from being proof the extension works in VimCode:
 it is not wired into CI, and `luajit` is Lua 5.1, not the Lua 5.4/mlua sandbox
 VimCode embeds — so the manual smoke below (in a real build) remains the real

@@ -446,7 +446,7 @@
     "name": "sql-tool",
     "display_name": "SQL Tool",
     "description": "SQLite-backed query runner with an async results grid",
-    "version": "1.11.0",
+    "version": "1.12.0",
     "file_extensions": [],
     "language_ids": [],
     "lsp": {
@@ -462,6 +462,7 @@
       "transport": "",
       "args": []
     },
+    "ui": { "kinds": ["form", "data_table", "text_display"], "services": ["process"] },
     "scripts": ["sql_tool.lua"],
     "workspace_markers": []
   },

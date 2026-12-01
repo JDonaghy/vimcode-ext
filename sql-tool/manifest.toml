@@ -1,7 +1,16 @@
 name = "sql-tool"
 display_name = "SQL Tool"
 description = "SQLite-backed query runner with an async results grid"
-version = "1.11.0"
+version = "1.12.0"
 file_extensions = []
 language_ids = []
 scripts = ["sql_tool.lua"]
+
+# Sandbox allow-list for the v3 UI (`ui.widget`/`ui.tree`, `vimcode.ui.open`)
+# the results pane and connection dialog are built from. `services` is
+# explicit (narrower than the default-to-everything an omitted `services`
+# means) because sql_tool.lua only ever calls `vimcode.loop.spawn` (to run
+# `sqlite3`), never `vimcode.http`/`vimcode.terminal`.
+[ui]
+kinds = ["form", "data_table", "text_display"]
+services = ["process"]

@@ -1,10 +1,11 @@
 -- Black-box test for sql-tool, driving open -> run -> results against a real
 -- fixture .db through the real `sqlite3` CLI.
 --
--- This mocks the `vimcode` global table (the only surface sql_tool.lua talks
--- to) well enough to load and drive ../sql_tool.lua unmodified, then asserts
--- on the state it produces: the recents list, the query buffer, and the
--- rendered body of the registered results view.
+-- This mocks the `vimcode` global table and the v3 `ui` global (the only two
+-- surfaces sql_tool.lua talks to) well enough to load and drive
+-- ../sql_tool.lua unmodified, then asserts on the state it produces: the
+-- recents list, the query buffer, and the retained props of whichever v3
+-- widget the results pane / connection dialog currently show.
 --
 -- Run it with:
 --   lua5.4 sql_tool_spec.lua      (or: luajit sql_tool_spec.lua)
@@ -252,10 +253,17 @@ local function make_mock(storage_backing)
   local mock = {
     commands = {},
     keymaps = {},
-    views = {},
+    -- v3 UI surface: `widgets[id] = {kind = .., props = ..}` is every
+    -- `ui.widget()`-built descriptor, merged (never kind-replaced) on a
+    -- later same-id call or `handle:set()`, mirroring the real store's own
+    -- upsert/set_fields semantics. `widget_handlers[id][event_kind]` is
+    -- whatever `handle:on(event_kind, cb)` last registered. `ui_views` is
+    -- every `vimcode.ui.open()` call, in order, each a `{widget_id, opts,
+    -- closed}` table a test can inspect or that `update`/`close` mutate.
+    widgets = {},
+    widget_handlers = {},
+    ui_views = {},
     messages = {},
-    opened_views = {},
-    refresh_calls = {},
     command_run_calls = {},
     last_picker = nil,
     panels = {},
@@ -392,14 +400,20 @@ local function make_mock(storage_backing)
     },
 
     ui = {
-      register_view = function(name, def)
-        mock.views[name] = def
-      end,
-      open_view = function(name, opts)
-        mock.opened_views[name] = opts
-      end,
-      refresh = function(name)
-        mock.refresh_calls[#mock.refresh_calls + 1] = name
+      -- `vimcode.ui.open(widget_handle, opts)`: records the placement
+      -- call and returns a handle whose `:update`/`:close` mutate the
+      -- same recorded entry a test reads back from `mock.ui_views`.
+      open = function(handle, opts)
+        local entry = { widget_id = handle:id(), opts = opts, closed = false }
+        mock.ui_views[#mock.ui_views + 1] = entry
+        return {
+          update = function(_, new_handle)
+            entry.widget_id = new_handle:id()
+          end,
+          close = function(_)
+            entry.closed = true
+          end,
+        }
       end,
     },
 
@@ -444,6 +458,64 @@ local function make_mock(storage_backing)
     },
   }
 
+  -- Bare global `ui` table (quadraui-lua's `ui.widget`/`ui.tree`, installed
+  -- as a global alongside `vimcode`, never nested under it) -- see
+  -- `load_extension`'s env construction below for how this reaches the
+  -- loaded chunk.
+  mock.ui = {
+    widget = function(kind, props)
+      local id = props.id
+      assert(id ~= nil, "ui.widget: props.id is required")
+      local existing = mock.widgets[id]
+      if existing == nil then
+        mock.widgets[id] = { kind = kind, props = props }
+      else
+        -- Mirrors the real store's upsert: a later call at the same id
+        -- merges fields into the EXISTING descriptor rather than
+        -- replacing its kind -- sql_tool.lua relies on this never
+        -- happening across a kind change (see RESULTS_TABLE_WIDGET /
+        -- RESULTS_TEXT_WIDGET's own doc), so this mock enforces the same
+        -- shape rather than silently being more permissive.
+        for k, v in pairs(props) do
+          existing.props[k] = v
+        end
+      end
+      local retained = mock.widgets[id]
+      return {
+        id = function(_) return id end,
+        kind = function(_) return retained.kind end,
+        set = function(_, patch)
+          for k, v in pairs(patch) do
+            retained.props[k] = v
+          end
+        end,
+        on = function(_, event_kind, cb)
+          mock.widget_handlers[id] = mock.widget_handlers[id] or {}
+          mock.widget_handlers[id][event_kind] = cb
+        end,
+        off = function(_, event_kind)
+          if mock.widget_handlers[id] then
+            mock.widget_handlers[id][event_kind] = nil
+          end
+        end,
+      }
+    end,
+    tree = function(node)
+      return node
+    end,
+  }
+
+  -- Test helper, not part of the mocked surface: fires `id`'s `event_kind`
+  -- handler (registered via `handle:on`) with the real dispatch shape --
+  -- `{<widget id>, <event payload>}` -- for whatever `FormEvent`/
+  -- `DataTableEvent` variant a test wants to drive.
+  mock.fire_widget_event = function(id, event_kind, payload)
+    local handlers = mock.widget_handlers[id]
+    local cb = handlers and handlers[event_kind]
+    assert(cb ~= nil, "no handler registered for " .. tostring(id) .. "." .. tostring(event_kind))
+    cb({ id, payload })
+  end
+
   return mock
 end
 
@@ -457,7 +529,7 @@ local function load_extension(mock)
   local f = assert(io.open(self_dir .. "../sql_tool.lua", "r"))
   local source = f:read("*a")
   f:close()
-  local env = setmetatable({ vimcode = mock.vimcode }, { __index = _G })
+  local env = setmetatable({ vimcode = mock.vimcode, ui = mock.ui }, { __index = _G })
   local chunk = assert(load(source, "sql_tool.lua", "t", env))
   chunk()
 end
@@ -478,6 +550,37 @@ end
 sqlite_exec(fixture_path, "CREATE TABLE t (a INTEGER, b TEXT); INSERT INTO t VALUES (1, 'x'), (2, 'y');")
 
 -- ---------------------------------------------------------------------------
+-- v3 widget helpers: unwrap a `StyledText` (`{spans = {{text = ..}, ...}}`)
+-- back to a plain string, and read whichever of the results pane's two
+-- fixed-id widgets (`sql_tool_results_table` / `sql_tool_results_text`) is
+-- the one `vimcode.ui.open`'s latest `:update()` call last pointed at.
+-- ---------------------------------------------------------------------------
+
+local function plain_text(styled)
+  local out = {}
+  for i, span in ipairs(styled.spans) do
+    out[i] = span.text
+  end
+  return table.concat(out)
+end
+
+local function current_results(m)
+  local last = m.ui_views[#m.ui_views]
+  ok(last ~= nil, "the results pane has been opened at least once")
+  return m.widgets[last.widget_id]
+end
+
+-- Joins a `text_display` widget's `lines` back into one newline-joined
+-- string, for a substring match against the whole status/error text.
+local function all_lines_text(widget)
+  local out = {}
+  for i, line in ipairs(widget.props.lines) do
+    out[i] = plain_text(line)
+  end
+  return table.concat(out, "\n")
+end
+
+-- ---------------------------------------------------------------------------
 -- Session 1: open the fixture, run a SELECT, check the rendered results.
 -- ---------------------------------------------------------------------------
 
@@ -488,9 +591,12 @@ load_extension(mock1)
 ok(mock1.commands.SqlOpen ~= nil, "SqlOpen command registered")
 ok(mock1.commands.SqlRun ~= nil, "SqlRun command registered")
 ok(mock1.commands.SqlPickRecent ~= nil, "SqlPickRecent command registered")
-ok(mock1.views.sql_tool_results ~= nil, "results view registered")
-equals(mock1.views.sql_tool_results.sidebar, false,
-  "results view registered sidebar=false (no stray activity-bar icon)")
+-- Unlike the old register_view API (eagerly registered at load, with an
+-- explicit `sidebar = false` opt-out), v3's `ui.widget`/`ui.open` build and
+-- place nothing until the first query runs, and a view `ui.open` places
+-- never gets an activity-bar icon regardless -- there is no load-time
+-- registration or sidebar flag left to assert on.
+equals(#mock1.ui_views, 0, "the results pane is not opened before any query runs")
 
 mock1.commands.SqlOpen(fixture_path)
 
@@ -509,10 +615,10 @@ equals(storage.recents and storage.recents[1], fixture_path, "fixture path remem
 do
   mock1.buffer.lines[#mock1.buffer.lines + 1] = "SELECT * FROM t ORDER BY a;"
   mock1.commands.SqlRun("")
-  local seeded = mock1.views.sql_tool_results.render(nil)
-  equals(seeded.kind, "table",
+  local seeded = current_results(mock1)
+  equals(seeded.kind, "data_table",
     "whole-buffer run including the seeded '-- <path>' comment executes (no 'unknown option: -')")
-  equals(#seeded.rows, 2, "seeded-comment whole-buffer run returns both rows")
+  equals(#seeded.props.rows, 2, "seeded-comment whole-buffer run returns both rows")
 end
 
 -- Simulate the user typing a query into the (now-current) buffer.
@@ -520,47 +626,51 @@ mock1.buffer.lines = { "SELECT * FROM t ORDER BY a;" }
 
 mock1.commands.SqlRun("")
 
-ok(mock1.opened_views.sql_tool_results ~= nil, "results view opened on first run")
-equals(mock1.opened_views.sql_tool_results.location, "tab", "results open as their own tab")
-ok(#mock1.refresh_calls >= 2, "results view refreshed at least once before and after the query")
+ok(#mock1.ui_views >= 1, "results view opened on first run")
+equals(mock1.ui_views[1].opts.placement, "tab", "results open as their own tab")
 -- A completion message is printed so a background re-run isn't silent.
 ok(mock1.messages[#mock1.messages] and mock1.messages[#mock1.messages]:match("row"),
   "a successful run announces its row count in the status line")
 
-local body1 = mock1.views.sql_tool_results.render(nil)
-equals(body1.kind, "table", "render() returns a table body for a successful query")
-equals(#body1.columns, 2, "two columns inferred from the query")
-equals(body1.columns[1].title, "a", "columns sorted alphabetically: a first")
-equals(body1.columns[2].title, "b", "columns sorted alphabetically: b second")
-equals(#body1.rows, 2, "two rows returned")
-equals(body1.rows[1].cells[1], "1", "row 1 column a")
-equals(body1.rows[1].cells[2], "x", "row 1 column b")
-equals(body1.rows[2].cells[1], "2", "row 2 column a")
-equals(body1.rows[2].cells[2], "y", "row 2 column b")
+local body1 = current_results(mock1)
+equals(body1.kind, "data_table", "a successful query shows a data_table widget")
+equals(#body1.props.columns, 2, "two columns inferred from the query")
+equals(body1.props.columns[1].title, "a", "columns sorted alphabetically: a first")
+equals(body1.props.columns[2].title, "b", "columns sorted alphabetically: b second")
+equals(#body1.props.rows, 2, "two rows returned")
+equals(plain_text(body1.props.rows[1].cells[1]), "1", "row 1 column a")
+equals(plain_text(body1.props.rows[1].cells[2]), "x", "row 1 column b")
+equals(plain_text(body1.props.rows[2].cells[1]), "2", "row 2 column a")
+equals(plain_text(body1.props.rows[2].cells[2]), "y", "row 2 column b")
 
--- #2034: each results column declares a `min_width` floored at its header
--- width, so a column name can't be squeezed to an unreadable sliver.
-equals(body1.columns[1].min_width, #"a", "column 'a' declares min_width = its header width")
-equals(body1.columns[2].min_width, #"b", "column 'b' declares min_width = its header width")
+-- #2034 (mirrored through v3's `ColumnWidth::Content{min, max}`): each
+-- results column floors at its header width, so a column name can't be
+-- squeezed to an unreadable sliver.
+equals(body1.props.columns[1].width.Content.min, #"a", "column 'a' floors its width at its header width")
+equals(body1.props.columns[2].width.Content.min, #"b", "column 'b' floors its width at its header width")
 
--- #2034: a header click is delivered to on_event. The engine itself reorders
--- the painted rows (numeric-aware, 3-state); our handler only mirrors that
--- cycle (unsorted -> asc -> desc -> unsorted) onto the status line, and must
--- NOT reorder our own rows. Column 'a' is display index 0 (0-based `col`).
-ok(mock1.views.sql_tool_results.on_event ~= nil, "results view registers an on_event handler")
-mock1.views.sql_tool_results.on_event(nil, { kind = "HeaderClicked", col = 0 })
+-- #2034: a header click is delivered to the `DataTable` handler. The engine
+-- itself reorders the painted rows (numeric-aware, 3-state); our handler
+-- only mirrors that cycle (unsorted -> asc -> desc -> unsorted) onto the
+-- status line, and must NOT reorder our own rows. Column 'a' is display
+-- index 0 (0-based `col`).
+ok(mock1.widget_handlers["sql_tool_results_table"]
+  and mock1.widget_handlers["sql_tool_results_table"].DataTable ~= nil,
+  "the results table registers a DataTable event handler")
+mock1.fire_widget_event("sql_tool_results_table", "DataTable", { HeaderClicked = { col = 0 } })
 ok(mock1.messages[#mock1.messages]:match("sorted by a asc"), "first header click reports asc")
-mock1.views.sql_tool_results.on_event(nil, { kind = "HeaderClicked", col = 0 })
+mock1.fire_widget_event("sql_tool_results_table", "DataTable", { HeaderClicked = { col = 0 } })
 ok(mock1.messages[#mock1.messages]:match("sorted by a desc"), "second click on same header reports desc")
-mock1.views.sql_tool_results.on_event(nil, { kind = "HeaderClicked", col = 0 })
+mock1.fire_widget_event("sql_tool_results_table", "DataTable", { HeaderClicked = { col = 0 } })
 ok(mock1.messages[#mock1.messages]:match("cleared sort on a"), "third click clears the sort")
-local after_click = mock1.views.sql_tool_results.render(nil)
-equals(after_click.rows[1].cells[1], "1",
+local after_click = current_results(mock1)
+equals(plain_text(after_click.props.rows[1].cells[1]), "1",
   "a header click does not reorder our own rows (the engine's overlay paints the order)")
--- A non-header event, and an out-of-range column index, are both ignored.
+-- A non-header DataTable event, and an out-of-range column index, are both
+-- ignored.
 local msgs_pre_hdr = #mock1.messages
-mock1.views.sql_tool_results.on_event(nil, { kind = "ItemSelected", index = 0 })
-mock1.views.sql_tool_results.on_event(nil, { kind = "HeaderClicked", col = 99 })
+mock1.fire_widget_event("sql_tool_results_table", "DataTable", { RowSelected = { idx = 0 } })
+mock1.fire_widget_event("sql_tool_results_table", "DataTable", { HeaderClicked = { col = 99 } })
 equals(#mock1.messages, msgs_pre_hdr, "a non-header event and an out-of-range header click are ignored")
 
 equals(mock1.commands.SqlCopyResults ~= nil, true, "SqlCopyResults command registered")
@@ -591,7 +701,7 @@ do
   mc.commands.SqlOpen(copy_db)
   mc.buffer.lines = { "SELECT c1, c2, c3 FROM weird ORDER BY c1;" }
   mc.commands.SqlRun("")
-  equals(mc.views.sql_tool_results.render(nil).kind, "table", "weird-values query renders a table")
+  equals(current_results(mc).kind, "data_table", "weird-values query renders a data_table")
 
   mc.commands.SqlCopyResults("csv")
   local copy_csv = mc.registers["+"]
@@ -655,17 +765,17 @@ end
 mock1.buffer.lines = { "SELECT * FROM nosuchtable;" }
 mock1.commands.SqlRun("")
 
-local body2 = mock1.views.sql_tool_results.render(nil)
-equals(body2.kind, "text_view", "render() falls back to text_view on error")
-ok(body2.text:match("no such table"), "error text surfaces sqlite3's own message")
+local body2 = current_results(mock1)
+equals(body2.kind, "text_display", "an error falls back to a text_display widget")
+ok(all_lines_text(body2):match("no such table"), "error text surfaces sqlite3's own message")
 
 -- A later successful query must still work after an error -- state wasn't
 -- left stuck in "running".
 mock1.buffer.lines = { "SELECT * FROM t WHERE a = 1;" }
 mock1.commands.SqlRun("")
-local body3 = mock1.views.sql_tool_results.render(nil)
-equals(body3.kind, "table", "a query after an error still renders a table")
-equals(#body3.rows, 1, "the post-error query returns the expected single row")
+local body3 = current_results(mock1)
+equals(body3.kind, "data_table", "a query after an error still renders a data_table")
+equals(#body3.props.rows, 1, "the post-error query returns the expected single row")
 
 -- ---------------------------------------------------------------------------
 -- Session 1, continued: a hand-typed numeric range runs only those lines.
@@ -676,9 +786,9 @@ mock1.buffer.lines = {
   "SELECT * FROM t WHERE a = 2;",
 }
 mock1.commands.SqlRun("2,2")
-local body4 = mock1.views.sql_tool_results.render(nil)
-equals(#body4.rows, 1, "numeric-range run executes only the selected line")
-equals(body4.rows[1].cells[1], "2", "numeric-range run picked the second SELECT, not the first")
+local body4 = current_results(mock1)
+equals(#body4.props.rows, 1, "numeric-range run executes only the selected line")
+equals(plain_text(body4.props.rows[1].cells[1]), "2", "numeric-range run picked the second SELECT, not the first")
 
 -- ---------------------------------------------------------------------------
 -- Session 2: a fresh mock sharing the same storage table simulates "recents
@@ -708,9 +818,9 @@ mock2.last_picker.on_select(fixture_path)
 ok(mock2.buffer == buffer_before_switch, "switching database via the picker does not recreate the query buffer")
 mock2.buffer.lines = { "SELECT * FROM t WHERE a = 2;" }
 mock2.commands.SqlRun("")
-local body5 = mock2.views.sql_tool_results.render(nil)
-equals(body5.kind, "table", "switching db via the recents picker reconnects sqlite3 correctly")
-equals(body5.rows[1].cells[2], "y", "query after picker-switch ran against the picked database")
+local body5 = current_results(mock2)
+equals(body5.kind, "data_table", "switching db via the recents picker reconnects sqlite3 correctly")
+equals(plain_text(body5.props.rows[1].cells[2]), "y", "query after picker-switch ran against the picked database")
 
 -- ---------------------------------------------------------------------------
 -- Session 3: a nonexistent path is refused up front -- no query buffer, no
@@ -746,34 +856,34 @@ mock4.buffer.lines = { "SELECT v, label FROM n;" }
 mock4.commands.SqlRun("")
 
 -- Columns are displayed alphabetically: label (index 1), v (index 2).
-local pre_sort = mock4.views.sql_tool_results.render(nil)
-equals(pre_sort.columns[1].title, "label", "sort fixture: column 1 is label")
-equals(pre_sort.columns[2].title, "v", "sort fixture: column 2 is v")
+local pre_sort = current_results(mock4)
+equals(pre_sort.props.columns[1].title, "label", "sort fixture: column 1 is label")
+equals(pre_sort.props.columns[2].title, "v", "sort fixture: column 2 is v")
 
 mock4.commands.SqlSort("v asc")
-local asc = mock4.views.sql_tool_results.render(nil)
-equals(asc.rows[1].cells[2], "", "null sorts first when ascending")
-equals(asc.rows[2].cells[2], "90", "numeric asc: 90 comes before 750/1000 (not lexicographic)")
-equals(asc.rows[3].cells[2], "750", "numeric asc: 750 second")
-equals(asc.rows[4].cells[2], "1000", "numeric asc: 1000 last")
+local asc = current_results(mock4)
+equals(plain_text(asc.props.rows[1].cells[2]), "", "null sorts first when ascending")
+equals(plain_text(asc.props.rows[2].cells[2]), "90", "numeric asc: 90 comes before 750/1000 (not lexicographic)")
+equals(plain_text(asc.props.rows[3].cells[2]), "750", "numeric asc: 750 second")
+equals(plain_text(asc.props.rows[4].cells[2]), "1000", "numeric asc: 1000 last")
 
 mock4.commands.SqlSort("v desc")
-local desc = mock4.views.sql_tool_results.render(nil)
-equals(desc.rows[1].cells[2], "1000", "numeric desc: 1000 first")
-equals(desc.rows[4].cells[2], "", "null sorts last when descending")
+local desc = current_results(mock4)
+equals(plain_text(desc.props.rows[1].cells[2]), "1000", "numeric desc: 1000 first")
+equals(plain_text(desc.props.rows[4].cells[2]), "", "null sorts last when descending")
 
 -- A 1-based column index is accepted as well as a name.
 mock4.commands.SqlSort("1 asc")
-local by_index = mock4.views.sql_tool_results.render(nil)
-equals(by_index.rows[1].cells[1], "k", "string column sorted ascending by index (k < m < z)")
-equals(by_index.rows[4].cells[1], "z", "string column ascending puts z last")
+local by_index = current_results(mock4)
+equals(plain_text(by_index.props.rows[1].cells[1]), "k", "string column sorted ascending by index (k < m < z)")
+equals(plain_text(by_index.props.rows[4].cells[1]), "z", "string column ascending puts z last")
 
 -- A bad column is reported, not silently ignored, and leaves rows untouched.
 local msgs_before = #mock4.messages
 mock4.commands.SqlSort("nosuchcol")
 ok(mock4.messages[#mock4.messages]:match("no such column"), "SqlSort on an unknown column reports it")
-local after_bad = mock4.views.sql_tool_results.render(nil)
-equals(after_bad.rows[1].cells[1], "k", "a failed sort leaves the existing order untouched")
+local after_bad = current_results(mock4)
+equals(plain_text(after_bad.props.rows[1].cells[1]), "k", "a failed sort leaves the existing order untouched")
 ok(#mock4.messages > msgs_before, "a failed sort still emits a message")
 
 -- ---------------------------------------------------------------------------
@@ -794,9 +904,9 @@ equals(#(mock5.panel_items["sql_tool"]["Views"] or {}), 0, "no views listed for 
 
 -- Enter on the table runs SELECT * ... LIMIT N into the results grid.
 mock5.handlers["panel_select"]("sql_tool|Tables|t||0")
-local panel_sel = mock5.views.sql_tool_results.render(nil)
-equals(panel_sel.kind, "table", "selecting a panel table runs a query into the results grid")
-equals(#panel_sel.rows, 2, "select-top-N returned the fixture's two rows")
+local panel_sel = current_results(mock5)
+equals(panel_sel.kind, "data_table", "selecting a panel table runs a query into the results grid")
+equals(#panel_sel.props.rows, 2, "select-top-N returned the fixture's two rows")
 
 -- Right-click opens an actions picker; "Copy name" copies the object name.
 mock5.handlers["panel_context_menu"]("sql_tool|Tables|t||0")
@@ -830,7 +940,7 @@ equals(#(mock5.panel_items["sql_tool"]["Tables"] or {}), 0, "disconnect clears t
 ok(mock5.messages[#mock5.messages]:match("disconnected"), "disconnect reports it")
 
 -- ---------------------------------------------------------------------------
--- Session 6: the connection dialog (a register_view form). Filling in a name
+-- Session 6: the connection dialog (a v3 `form` widget). Filling in a name
 -- and a path and clicking Connect opens the database, populates the tree, and
 -- saves the connection -- which then appears in the panel's Connection section
 -- and can be reconnected from the connect picker.
@@ -840,23 +950,28 @@ local storage6 = {}
 local mock6 = make_mock(storage6)
 load_extension(mock6)
 
-local dialog = mock6.views["sql_tool_conn"]
-ok(dialog ~= nil, "connection dialog view registered at load")
-equals(dialog.sidebar, false, "connection dialog registered sidebar=false (opened only as a tab)")
 ok(mock6.commands.SqlNewConnection ~= nil, "SqlNewConnection command registered")
 ok(mock6.commands.SqlConnections ~= nil, "SqlConnections command registered")
 
--- The dialog renders a field stack with a name, an engine dropdown, the
--- SQLite path field, and a Connect / Cancel button row (Connect first, so
--- Enter on the row connects).
-local form = dialog.render(nil)
-ok(form.fields ~= nil, "dialog renders a field stack")
+-- Unlike the old register_view API, nothing is built until the dialog is
+-- actually opened.
+equals(mock6.widgets["sql_tool_conn_form"], nil, "the connection form is not built before it is opened")
+mock6.commands.SqlNewConnection("")
+local dialog = mock6.widgets["sql_tool_conn_form"]
+ok(dialog ~= nil, "SqlNewConnection builds the connection form widget")
+equals(dialog.kind, "form", "the connection dialog is a v3 form widget")
+equals(mock6.ui_views[#mock6.ui_views].opts.placement, "tab", "the dialog opens as its own tab")
+
+-- The form has a field stack with a name, an engine dropdown, the SQLite
+-- path field, and a Connect / Cancel button row (Connect first, so Enter
+-- on the row connects).
+ok(dialog.props.fields ~= nil, "dialog renders a field stack")
 local has_path, action_ids = false, nil
-for _, f in ipairs(form.fields) do
+for _, f in ipairs(dialog.props.fields) do
   if f.id == "f:path" then has_path = true end
-  if f.type == "buttons" and f.id == "actions" then
+  if f.id == "actions" and type(f.kind) == "table" and f.kind.ButtonRow then
     action_ids = {}
-    for i, b in ipairs(f.buttons) do action_ids[i] = b.id end
+    for i, b in ipairs(f.kind.ButtonRow.buttons) do action_ids[i] = b.id end
   end
 end
 ok(has_path, "dialog shows the SQLite 'path' field")
@@ -865,9 +980,9 @@ equals(action_ids and table.concat(action_ids, ","), "connect,cancel",
   "the action row is Connect then Cancel")
 
 -- Fill in the form and click Connect.
-dialog.on_event(nil, { kind = "TextChanged", widget_id = "name", value = "myfix" })
-dialog.on_event(nil, { kind = "TextChanged", widget_id = "f:path", value = fixture_path })
-dialog.on_event(nil, { kind = "ButtonClicked", widget_id = "connect" })
+mock6.fire_widget_event("sql_tool_conn_form", "Form", { TextInputChanged = { id = "name", value = "myfix" } })
+mock6.fire_widget_event("sql_tool_conn_form", "Form", { TextInputChanged = { id = "f:path", value = fixture_path } })
+mock6.fire_widget_event("sql_tool_conn_form", "Form", { ButtonClicked = { id = "connect" } })
 
 local dlg_tables = mock6.panel_items["sql_tool"]["Tables"]
 ok(dlg_tables and #dlg_tables == 1 and dlg_tables[1].text == "t",
@@ -877,14 +992,15 @@ equals(storage6.connections and #storage6.connections, 1, "the connection was pe
 equals(storage6.connections[1].name, "myfix", "the saved connection kept its name")
 equals(storage6.connections[1].values.path, fixture_path, "the saved connection kept its path")
 
--- Cancel clears the form and closes the dialog's tab (via an ex command,
--- as there is no vimcode.ui.close_view).
-dialog.on_event(nil, { kind = "TextChanged", widget_id = "name", value = "scratch" })
-dialog.on_event(nil, { kind = "ButtonClicked", widget_id = "cancel" })
-equals(mock6.command_run_calls[#mock6.command_run_calls], "tabclose", "Cancel closes the dialog tab")
+-- Cancel clears the form and closes the dialog's tab -- v3's `vimcode.ui.
+-- open` view handle supports `:close()` directly, no `tabclose` ex-command
+-- workaround needed.
+mock6.fire_widget_event("sql_tool_conn_form", "Form", { TextInputChanged = { id = "name", value = "scratch" } })
+mock6.fire_widget_event("sql_tool_conn_form", "Form", { ButtonClicked = { id = "cancel" } })
+ok(mock6.ui_views[#mock6.ui_views].closed, "Cancel closes the dialog tab")
 local cancelled_name
-for _, f in ipairs(dialog.render(nil).fields) do
-  if f.id == "name" then cancelled_name = f.value end
+for _, f in ipairs(dialog.props.fields) do
+  if f.id == "name" then cancelled_name = f.kind.TextInput.value end
 end
 equals(cancelled_name, "", "Cancel clears the typed name")
 equals(#storage6.connections, 1, "Cancel saves no connection")
@@ -947,16 +1063,16 @@ equals(#mock7.pending_spawns, 2, "a second query launches even though the first'
 
 -- Deliver ONLY query 2's exit (query 1 stays stuck forever).
 mock7.pending_spawns[2]()
-local body7 = mock7.views.sql_tool_results.render(nil)
-equals(body7.kind, "table", "the second query renders results despite the first's exit never arriving")
-equals(#body7.rows, 2, "the second query returned both rows")
+local body7 = current_results(mock7)
+equals(body7.kind, "data_table", "the second query renders results despite the first's exit never arriving")
+equals(#body7.props.rows, 2, "the second query returned both rows")
 
 -- Now deliver query 1's late, stale exit: it is superseded, so it must be
 -- ignored rather than clobbering the newer results with its error.
 mock7.pending_spawns[1]()
-local body7b = mock7.views.sql_tool_results.render(nil)
-equals(body7b.kind, "table", "a superseded query's late exit does not overwrite newer results")
-equals(#body7b.rows, 2, "the newer results survive the stale exit")
+local body7b = current_results(mock7)
+equals(body7b.kind, "data_table", "a superseded query's late exit does not overwrite newer results")
+equals(#body7b.props.rows, 2, "the newer results survive the stale exit")
 
 -- ---------------------------------------------------------------------------
 -- Session 8: the reported repro exactly -- a bad query, then a good one,
@@ -972,15 +1088,15 @@ mock8.spawn_mode = "defer"
 mock8.buffer.lines = { "SELECT * FROM nosuchtable;" }
 mock8.commands.SqlRun("")
 mock8.pending_spawns[1]() -- query 1's exit: error
-local e8 = mock8.views.sql_tool_results.render(nil)
-equals(e8.kind, "text_view", "the bad query shows an error")
+local e8 = current_results(mock8)
+equals(e8.kind, "text_display", "the bad query shows an error")
 
 mock8.buffer.lines = { "SELECT * FROM t ORDER BY a;" }
 mock8.commands.SqlRun("")
 mock8.pending_spawns[2]() -- query 2's exit: rows
-local g8 = mock8.views.sql_tool_results.render(nil)
-equals(g8.kind, "table", "a good query after an error shows a table, not nothing")
-equals(#g8.rows, 2, "the good query shows its rows")
+local g8 = current_results(mock8)
+equals(g8.kind, "data_table", "a good query after an error shows a data_table, not nothing")
+equals(#g8.props.rows, 2, "the good query shows its rows")
 
 -- ---------------------------------------------------------------------------
 
