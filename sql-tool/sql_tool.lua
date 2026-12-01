@@ -382,10 +382,10 @@ local function build_results_text_widget()
   end
   local display_lines = {}
   for line in (text .. "\n"):gmatch("([^\n]*)\n") do
-    display_lines[#display_lines + 1] = { spans = { { text = line } } }
+    display_lines[#display_lines + 1] = st(line)
   end
   if #display_lines == 0 then
-    display_lines[1] = { spans = { { text = "" } } }
+    display_lines[1] = st("")
   end
   return ui.widget("text_display", { id = RESULTS_TEXT_WIDGET, lines = display_lines })
 end
@@ -399,14 +399,16 @@ local function build_results_table_widget()
     -- old `min_width`, JDonaghy/vimcode#2034) and otherwise sizes to
     -- content; v3's `ColumnWidth` has no "floor, then grow with no
     -- ceiling" variant, so `max` is set generously high rather than
-    -- omitted.
+    -- omitted. `min`/`max` are character cells on the TUI backend but
+    -- pixels on GUI backends, so this floor does almost nothing to stop a
+    -- GUI column from squeezing narrower than its header text.
     view_columns[i] = { title = name, width = { Content = { min = #name, max = 100000 } } }
   end
   local table_rows = {}
   for i, row in ipairs(rows) do
     local cells = {}
     for ci, cell in ipairs(row.cells) do
-      cells[ci] = { spans = { { text = cell } } }
+      cells[ci] = st(cell)
     end
     table_rows[i] = { cells = cells }
   end
